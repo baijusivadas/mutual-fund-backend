@@ -62,8 +62,14 @@ const getAllItems = async (
   const where = userRole === 'superAdmin' ? {} : { created_by: userId };
 
   // Clamp limit dynamically using configurable bounds
-  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || DEFAULT_PAGE_LIMIT, 1), MAX_PAGE_LIMIT);
-  const safeOffset = (Math.max(parseInt(page, 10) || DEFAULT_PAGE, 1) - 1) * safeLimit;
+  const defaultLimit = DEFAULT_PAGE_LIMIT || 20;
+  const maxLimit = MAX_PAGE_LIMIT || 100;
+  const defaultPage = DEFAULT_PAGE || 1;
+  const parsedLimit = parseInt(limit, 10);
+  const parsedPage = parseInt(page, 10);
+  const safeLimit = Math.min(Math.max(Number.isFinite(parsedLimit) ? parsedLimit : defaultLimit, 1), maxLimit);
+  const safePage = Math.max(Number.isFinite(parsedPage) ? parsedPage : defaultPage, 1);
+  const safeOffset = (safePage - 1) * safeLimit;
 
   const { count, rows } = await model.findAndCountAll({
     where,
