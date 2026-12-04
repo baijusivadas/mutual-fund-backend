@@ -1,16 +1,22 @@
 'use strict';
 
 const jwt = require('jsonwebtoken');
-const { active_sessions, auth_users } = require('../models');
 
-const authenticate = async (req, res, next) => {
-  // Support both Authorization Bearer header and secure HttpOnly cookie
+/**
+ * JWT-only authentication middleware.
+ *
+ * Zero DB hits — validates the access token signature and expiry only.
+ * On TOKEN_EXPIRED the frontend silently calls /auth/refresh.
+ */
+const authenticate = (req, res, next) => {
+  // ── Extract token from Bearer header or legacy cookies ─────────────────
   let token = null;
   const authHeader = req.headers.authorization;
 
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.split(' ')[1];
   } else if (req.headers.cookie) {
+    // Legacy cookie fallback during migration period
     const cookies = Object.fromEntries(
       req.headers.cookie.split(';').map((c) => {
         const [k, ...v] = c.trim().split('=');
@@ -31,10 +37,19 @@ const authenticate = async (req, res, next) => {
     });
   }
 
-  // ── JWT verification ────────────────────────────────────────────────────
-  let decoded;
+  // ── JWT verification (synchronous, no DB) ──────────────────────────────
   try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    req.user = {
+      id: decoded.id,
+      email: decoded.email,
+      role: decoded.role || 'user',
+      tenantId: decoded.tenantId || decoded.tenant_id || null,
+      permissions: decoded.permissions || [],
+    };
+
+    next();
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
       return res.status(401).json({
@@ -42,8 +57,8 @@ const authenticate = async (req, res, next) => {
         status: 'error',
         statusCode: 401,
         errorCode: 'TOKEN_EXPIRED',
-        error: 'Token expired. Please log in again.',
-        message: 'Token expired. Please log in again.',
+        error: 'Token expired',
+        message: 'Token expired',
       });
     }
     if (err.name === 'JsonWebTokenError') {
@@ -56,53 +71,6 @@ const authenticate = async (req, res, next) => {
         message: 'Invalid token. Please log in again.',
       });
     }
-    return next(err);
-  }
-
-  // ── Session validation ──────────────────────────────────────────────────
-  try {
-    const session = await active_sessions.findOne({ where: { token } });
-    if (!session) {
-      return res.status(401).json({
-        success: false,
-        status: 'error',
-        statusCode: 401,
-        errorCode: 'SESSION_EXPIRED',
-        error: 'Session expired or logged out. Please log in again.',
-        message: 'Session expired or logged out. Please log in again.',
-      });
-    }
-
-    if (new Date() > new Date(session.expires_at)) {
-      await session.destroy();
-      return res.status(401).json({
-        success: false,
-        status: 'error',
-        statusCode: 401,
-        errorCode: 'SESSION_EXPIRED',
-        error: 'Session expired. Please log in again.',
-        message: 'Session expired. Please log in again.',
-      });
-    }
-
-    let tenantId = decoded.tenantId || decoded.tenant_id;
-    if (!tenantId && auth_users) {
-      const dbUser = await auth_users.findByPk(decoded.id, { attributes: ['tenant_id'] });
-      if (dbUser && dbUser.tenant_id) {
-        tenantId = dbUser.tenant_id;
-      }
-    }
-
-    req.user = {
-      id: decoded.id,
-      email: decoded.email,
-      role: decoded.role || 'user',
-      tenantId: tenantId || null,
-      permissions: decoded.permissions || [],
-    };
-
-    next();
-  } catch (err) {
     next(err);
   }
 };
