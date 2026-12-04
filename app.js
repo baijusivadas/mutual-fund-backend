@@ -46,6 +46,9 @@ if (process.env.JWT_SECRET.length < 32) {
 
 const app = express();
 
+// Enable proxy trust for Vercel / reverse proxy deployment so req.ip and rate limiters work accurately
+app.set('trust proxy', 1);
+
 // ─── Security Headers ────────────────────────────────────────────────────────
 app.use(
   helmet({
@@ -154,27 +157,55 @@ const defaultPort = 3000;
 const PORT = process.env.PORT ? parseInt(process.env.PORT) : defaultPort;
 
 if (require.main === module) {
-  const server = app.listen(PORT, () => {
-    console.log(`✅ Server running on http://localhost:${PORT}`);
-  });
+  const isPm2 = process.env.pm_id !== undefined || process.env.NODE_APP_INSTANCE !== undefined;
+  const workerLabel = isPm2 ? `PM2 Worker #${process.env.NODE_APP_INSTANCE || '0'}` : 'Single Instance';
 
-  server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE') {
-      const fallbackPort = process.env.PORT_FALLBACK ? parseInt(process.env.PORT_FALLBACK) : 0;
-      if (fallbackPort) {
-        server.close();
-        app.listen(fallbackPort, () => {
-          console.log(`⚠️ Port ${PORT} in use. Fallback to port ${fallbackPort}`);
-        });
-      } else {
-        console.error(`❌ Port ${PORT} already in use and no fallback provided.`);
-        process.exitCode = 1;
-      }
-    } else {
-      console.error('Server error:', err);
-      process.exitCode = 1;
+  const server = app.listen(PORT, () => {
+    console.log(`✅ Server running on http://localhost:${PORT} (${workerLabel}, PID: ${process.pid})`);
+
+    // Notify PM2 that this cluster worker is fully booted and ready to take traffic
+    if (typeof process.send === 'function') {
+      process.send('ready');
     }
   });
+
+    server.on('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        const fallbackPort = process.env.PORT_FALLBACK ? parseInt(process.env.PORT_FALLBACK) : 0;
+        if (fallbackPort) {
+          server.close();
+          app.listen(fallbackPort, () => {
+            console.log(`⚠️ Port ${PORT} in use. Fallback to port ${fallbackPort}`);
+          });
+        } else {
+          console.error(`❌ Port ${PORT} already in use and no fallback provided.`);
+          process.exitCode = 1;
+        }
+      } else {
+        console.error('Server error:', err);
+        process.exitCode = 1;
+      }
+    });
+
+    // Graceful drain on shutdown signals (PM2 reload/stop)
+    const gracefulShutdown = (signal) => {
+      console.log(`🛑 ${workerLabel} (PID: ${process.pid}) received ${signal}. Draining connections...`);
+      server.close(async () => {
+        try {
+          const { sequelize } = require('./models');
+          if (sequelize) await sequelize.close();
+        } catch {
+          // ignore DB close error
+        }
+        process.exit(0);
+      });
+
+      // Force exit after 5s if connections do not close
+      setTimeout(() => process.exit(1), 5000);
+    };
+
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 module.exports = app;

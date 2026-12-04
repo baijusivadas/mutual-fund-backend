@@ -4,6 +4,7 @@ const {
   auth_users,
   pending_users,
   active_sessions,
+  refresh_tokens,
   auth_activity_logs,
   User,
   user_roles,
@@ -13,14 +14,22 @@ const {
   Sequelize,
 } = require('../models');
 const { Op } = Sequelize;
-const bcrypt = require('bcryptjs');
+const argon2 = require('@node-rs/argon2');
+const bcrypt = require('bcryptjs'); // kept for reading legacy hashes
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const { JWT_EXPIRES_IN, SESSION_DURATION_MS } = require('../config/constants');
+const {
+  ACCESS_TOKEN_EXPIRES_IN,
+  REFRESH_TOKEN_EXPIRES_DAYS,
+  JWT_EXPIRES_IN,
+  SESSION_DURATION_MS,
+} = require('../config/constants');
 const { ROLE_PERMISSIONS } = require('../config/permissions');
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes lockout
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
 
 const createAuthError = (message, status = 400) => {
   const error = new Error(message);
@@ -41,10 +50,97 @@ if (!process.env.JWT_SECRET) {
   throw new Error('FATAL: JWT_SECRET environment variable is not set. Server cannot start.');
 }
 
+// ── Password Hashing (argon2id) ──────────────────────────────────────────────
+
+const ARGON2_OPTIONS = {
+  algorithm: 2, // argon2id
+  memoryCost: 65536, // 64 MB
+  timeCost: 3,
+  parallelism: 4,
+};
+
 /**
- * Validate password strength
- * Must contain min 8 chars, at least one uppercase, one lowercase, one number
+ * Hash a plaintext password with argon2id.
  */
+const hashPassword = async (password) => {
+  return argon2.hash(password, ARGON2_OPTIONS);
+};
+
+/**
+ * Verify password against stored hash.
+ * Supports both legacy bcrypt ($2a$/$2b$) and argon2id ($argon2id$) hashes.
+ * Auto-upgrades bcrypt hashes to argon2id on successful verification.
+ */
+const verifyPasswordAndUpgrade = async (password, storedHash, authUser) => {
+  const isBcrypt = storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$');
+
+  let isMatch = false;
+  if (isBcrypt) {
+    isMatch = await bcrypt.compare(password, storedHash);
+  } else {
+    isMatch = await argon2.verify(storedHash, password);
+  }
+
+  if (!isMatch) return false;
+
+  // Auto-upgrade bcrypt → argon2id (non-blocking, fire-and-forget)
+  if (isBcrypt) {
+    const newHash = await hashPassword(password);
+    authUser.update({ password_hash: newHash }).catch(() => {});
+  }
+
+  return true;
+};
+
+// ── Token Utilities ──────────────────────────────────────────────────────────
+
+/**
+ * Generate a cryptographically secure opaque refresh token.
+ */
+const generateOpaqueToken = () => {
+  return crypto.randomBytes(48).toString('base64url');
+};
+
+/**
+ * SHA-256 hash the raw refresh token for DB storage.
+ */
+const hashRefreshToken = (raw) => {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+};
+
+/**
+ * Sign a short-lived JWT access token (15 min by default).
+ */
+const signAccessToken = (payload) => {
+  return jwt.sign(payload, process.env.JWT_SECRET, {
+    expiresIn: ACCESS_TOKEN_EXPIRES_IN || '15m',
+  });
+};
+
+// ── Role & Tenant Resolution ─────────────────────────────────────────────────
+
+const resolveRoleAndTenant = async (authUser) => {
+  const userRoleRecord = await user_roles.findOne({ where: { user_id: authUser.id } });
+  const role = userRoleRecord ? userRoleRecord.role : 'user';
+
+  let tenantId = authUser.tenant_id;
+  if (!tenantId && OrganizationMember) {
+    const member = await OrganizationMember.findOne({
+      where: { user_id: authUser.id, status: 'active' },
+    });
+    if (member) tenantId = member.organization_id;
+  }
+  if (!tenantId) {
+    const defaultOrg = await Organization.findOne({ where: { status: 'active' } });
+    if (defaultOrg) tenantId = defaultOrg.id;
+  }
+
+  const permissions = ROLE_PERMISSIONS[role] || [];
+  return { role, tenantId: tenantId || null, permissions };
+};
+
+// ── Password Validation ──────────────────────────────────────────────────────
+
 const validatePasswordStrength = (password) => {
   if (!password || password.length < 8) {
     throw createAuthError('Password must be at least 8 characters long', 400);
@@ -60,6 +156,8 @@ const validatePasswordStrength = (password) => {
     );
   }
 };
+
+// ── Auth Operations ──────────────────────────────────────────────────────────
 
 const signup = async () => {
   throw emailDeliveryUnavailable();
@@ -86,10 +184,8 @@ const verifyOTP = async (email, otp) => {
     throw createAuthError('OTP expired', 400);
   }
 
-  // Find or use default organization
   let defaultOrg = await Organization.findOne({ where: { status: 'active' } });
 
-  // Wrap in transaction to ensure atomicity
   await sequelize.transaction(async (t) => {
     const newAuthUser = await auth_users.create(
       {
@@ -155,12 +251,12 @@ const login = async (email, password, context = {}) => {
         423
       );
     } else {
-      // Auto-unlock after lockout period has passed
       await authUser.update({ is_locked: false, login_attempts: 0 });
     }
   }
 
-  const isMatch = await bcrypt.compare(password, authUser.password_hash);
+  // ── Password verification with auto-upgrade ──────────────────────────────
+  const isMatch = await verifyPasswordAndUpgrade(password, authUser.password_hash, authUser);
   if (!isMatch) {
     const newAttempts = (authUser.login_attempts || 0) + 1;
     const shouldLock = newAttempts >= MAX_FAILED_ATTEMPTS;
@@ -172,14 +268,16 @@ const login = async (email, password, context = {}) => {
     });
 
     if (auth_activity_logs) {
-      await auth_activity_logs.create({
-        id: crypto.randomUUID(),
-        user_id: authUser.id,
-        event_type: 'FAILED_LOGIN',
-        ip_address: context.ip || null,
-        user_agent: context.userAgent || null,
-        created_at: new Date(),
-      }).catch(() => {});
+      await auth_activity_logs
+        .create({
+          id: crypto.randomUUID(),
+          user_id: authUser.id,
+          event_type: 'FAILED_LOGIN',
+          ip_address: context.ip || null,
+          user_agent: context.userAgent || null,
+          created_at: new Date(),
+        })
+        .catch(() => {});
     }
 
     if (shouldLock) {
@@ -192,74 +290,178 @@ const login = async (email, password, context = {}) => {
     throw createAuthError('Invalid credentials', 401);
   }
 
-  // Successful login — reset failed attempts and record login
+  // ── Successful login ─────────────────────────────────────────────────────
   await authUser.update({
     login_attempts: 0,
     is_locked: false,
     last_login_at: new Date(),
   });
 
-  // Resolve user role
-  const userRoleRecord = await user_roles.findOne({ where: { user_id: authUser.id } });
-  const role = userRoleRecord ? userRoleRecord.role : 'user';
+  const { role, tenantId, permissions } = await resolveRoleAndTenant(authUser);
 
-  // Resolve active tenant / organization
-  let tenantId = authUser.tenant_id;
-  if (!tenantId && OrganizationMember) {
-    const member = await OrganizationMember.findOne({
-      where: { user_id: authUser.id, status: 'active' },
-    });
-    if (member) tenantId = member.organization_id;
-  }
-  if (!tenantId) {
-    const defaultOrg = await Organization.findOne({ where: { status: 'active' } });
-    if (defaultOrg) tenantId = defaultOrg.id;
-  }
+  // Sign short-lived access token (15 min)
+  const accessToken = signAccessToken({
+    id: authUser.id,
+    email: authUser.email,
+    role,
+    tenantId,
+    permissions,
+  });
 
-  const permissions = ROLE_PERMISSIONS[role] || [];
+  // Generate opaque refresh token and store its hash
+  const rawRefreshToken = generateOpaqueToken();
+  const tokenHash = hashRefreshToken(rawRefreshToken);
+  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_EXPIRES_DAYS * 24 * 60 * 60 * 1000);
 
-  const token = jwt.sign(
-    {
-      id: authUser.id,
-      email: authUser.email,
-      role,
-      tenantId: tenantId || null,
-      permissions,
-    },
+  await refresh_tokens.create({
+    id: crypto.randomUUID(),
+    auth_user_id: authUser.id,
+    token_hash: tokenHash,
+    expires_at: expiresAt,
+    ip_address: context.ip || null,
+    user_agent: context.userAgent || null,
+    created_at: new Date(),
+  });
+
+  // Also create legacy active_sessions for backward compat
+  const legacyToken = jwt.sign(
+    { id: authUser.id, email: authUser.email, role, tenantId, permissions },
     process.env.JWT_SECRET,
-    {
-      expiresIn: JWT_EXPIRES_IN || '24h',
-    }
+    { expiresIn: JWT_EXPIRES_IN || '24h' }
   );
 
   await active_sessions.create({
     id: crypto.randomUUID(),
     auth_user_id: authUser.id,
-    token,
+    token: legacyToken,
     expires_at: new Date(Date.now() + (SESSION_DURATION_MS || 24 * 60 * 60 * 1000)),
   });
 
+  // Cleanup expired refresh tokens for this user (async, non-blocking)
+  refresh_tokens
+    .destroy({
+      where: {
+        auth_user_id: authUser.id,
+        expires_at: { [Op.lt]: new Date() },
+      },
+    })
+    .catch(() => {});
+
   if (auth_activity_logs) {
-    await auth_activity_logs.create({
-      id: crypto.randomUUID(),
-      user_id: authUser.id,
-      event_type: 'LOGIN_SUCCESS',
-      ip_address: context.ip || null,
-      user_agent: context.userAgent || null,
-      created_at: new Date(),
-    }).catch(() => {});
+    await auth_activity_logs
+      .create({
+        id: crypto.randomUUID(),
+        user_id: authUser.id,
+        event_type: 'LOGIN_SUCCESS',
+        ip_address: context.ip || null,
+        user_agent: context.userAgent || null,
+        created_at: new Date(),
+      })
+      .catch(() => {});
   }
 
   const user = await User.findOne({ where: { auth_user_id: authUser.id } });
 
   return {
     user,
-    token,
+    accessToken,
+    refreshToken: rawRefreshToken,
+    // Legacy field — frontend reads payload.token during migration period
+    token: legacyToken,
     role,
-    tenantId: tenantId || null,
+    tenantId,
     permissions,
   };
 };
+
+// ── Refresh Access Token ─────────────────────────────────────────────────────
+
+const refreshAccessToken = async (rawRefreshToken, context = {}) => {
+  if (!rawRefreshToken) {
+    throw createAuthError('Refresh token required', 401);
+  }
+
+  const tokenHash = hashRefreshToken(rawRefreshToken);
+  const record = await refresh_tokens.findOne({ where: { token_hash: tokenHash } });
+
+  if (!record) {
+    throw createAuthError('Invalid refresh token', 401);
+  }
+
+  if (new Date() > new Date(record.expires_at)) {
+    await record.destroy().catch(() => {});
+    throw createAuthError('Refresh token expired', 401);
+  }
+
+  // Look up user
+  const authUser = await auth_users.findByPk(record.auth_user_id);
+  if (!authUser) {
+    await record.destroy().catch(() => {});
+    throw createAuthError('User not found', 401);
+  }
+
+  const { role, tenantId, permissions } = await resolveRoleAndTenant(authUser);
+
+  // ── Token Rotation: delete old, create new ─────────────────────────────
+  await record.destroy();
+
+  const newRawRefreshToken = generateOpaqueToken();
+  const newTokenHash = hashRefreshToken(newRawRefreshToken);
+  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_EXPIRES_DAYS * 24 * 60 * 60 * 1000);
+
+  await refresh_tokens.create({
+    id: crypto.randomUUID(),
+    auth_user_id: authUser.id,
+    token_hash: newTokenHash,
+    expires_at: expiresAt,
+    ip_address: context.ip || null,
+    user_agent: context.userAgent || null,
+    created_at: new Date(),
+  });
+
+  // Sign new short-lived access token
+  const accessToken = signAccessToken({
+    id: authUser.id,
+    email: authUser.email,
+    role,
+    tenantId,
+    permissions,
+  });
+
+  const user = await User.findOne({ where: { auth_user_id: authUser.id } });
+
+  return {
+    accessToken,
+    refreshToken: newRawRefreshToken,
+    user,
+    role,
+    tenantId,
+    permissions,
+  };
+};
+
+// ── Logout ───────────────────────────────────────────────────────────────────
+
+const logout = async (rawRefreshToken) => {
+  // New flow: delete refresh token by hash
+  if (rawRefreshToken) {
+    const tokenHash = hashRefreshToken(rawRefreshToken);
+    await refresh_tokens.destroy({ where: { token_hash: tokenHash } }).catch(() => {});
+  }
+  return { message: 'Logged out successfully' };
+};
+
+/**
+ * Legacy logout (for backward compat — removes active_sessions entry)
+ */
+const logoutLegacy = async (token) => {
+  const { delCache } = require('../utils/cache.util');
+  delCache(`auth_session_${token}`);
+  await active_sessions.destroy({ where: { token } }).catch(() => {});
+  return { message: 'Logged out successfully' };
+};
+
+// ── Other Operations ─────────────────────────────────────────────────────────
 
 const forgotPassword = async () => {
   throw emailDeliveryUnavailable();
@@ -273,9 +475,7 @@ const getAllUsersWithRoles = async (tenantId = null) => {
   const authUsers = await auth_users.findAll({ where: authUserWhere });
   const allowedAuthIds = new Set(authUsers.map((au) => au.id));
 
-  const filteredUsers = tenantId
-    ? users.filter((u) => allowedAuthIds.has(u.auth_user_id))
-    : users;
+  const filteredUsers = tenantId ? users.filter((u) => allowedAuthIds.has(u.auth_user_id)) : users;
 
   return filteredUsers.map((user) => {
     const authUser = authUsers.find((au) => au.id === user.auth_user_id);
@@ -309,7 +509,12 @@ const updateUserRole = async (userId, newRole) => {
           { transaction: t }
         );
 
+    // Invalidate all sessions for this user (force re-login with new role)
     await active_sessions.destroy({
+      where: { auth_user_id: userId },
+      transaction: t,
+    });
+    await refresh_tokens.destroy({
       where: { auth_user_id: userId },
       transaction: t,
     });
@@ -324,18 +529,11 @@ const deleteUser = async (userId) => {
     }
     await user_roles.destroy({ where: { user_id: userId }, transaction: t });
     await active_sessions.destroy({ where: { auth_user_id: userId }, transaction: t });
+    await refresh_tokens.destroy({ where: { auth_user_id: userId }, transaction: t });
     await User.destroy({ where: { auth_user_id: userId }, transaction: t });
     await auth_users.destroy({ where: { id: userId }, transaction: t });
   });
   return { message: 'User and all associated data deleted successfully' };
-};
-
-const logout = async (token) => {
-  const destroyed = await active_sessions.destroy({ where: { token } });
-  if (!destroyed) {
-    throw createAuthError('Session not found or already expired', 404);
-  }
-  return { message: 'Logged out successfully' };
 };
 
 const updateUserProfile = async (userId, { full_name }) => {
@@ -352,10 +550,13 @@ module.exports = {
   verifyOTP,
   login,
   logout,
+  logoutLegacy,
+  refreshAccessToken,
   forgotPassword,
   getAllUsersWithRoles,
   updateUserRole,
   updateUserProfile,
   deleteUser,
   validatePasswordStrength,
+  hashPassword,
 };

@@ -1,3 +1,5 @@
+'use strict';
+
 const {
   FundHouse,
   MutualFund,
@@ -7,19 +9,30 @@ const {
   Stock,
   StockPrice,
 } = require('../models');
+const { getCache, setCache, delCache } = require('../utils/cache.util');
 const crypto = require('crypto');
+
+const FUND_HOUSES_CACHE_KEY = 'master:fund_houses';
+const FUND_HOUSES_TTL = 600; // 10 minutes
 
 // --- Mutual Funds ---
 
 const createFundHouse = async (data) => {
+  delCache(FUND_HOUSES_CACHE_KEY);
   return await FundHouse.create({ ...data, id: crypto.randomUUID() });
 };
 
 const getFundHouses = async () => {
-  return await FundHouse.findAll({ include: [MutualFund] });
+  const cached = getCache(FUND_HOUSES_CACHE_KEY);
+  if (cached) return cached;
+
+  const result = await FundHouse.findAll({ include: [MutualFund] });
+  setCache(FUND_HOUSES_CACHE_KEY, result, FUND_HOUSES_TTL);
+  return result;
 };
 
 const createMutualFund = async (data) => {
+  delCache(FUND_HOUSES_CACHE_KEY);
   return await MutualFund.create({ ...data, id: crypto.randomUUID() });
 };
 
@@ -62,15 +75,7 @@ const createStock = async (data) => {
 const getStocks = async (filters = {}) => {
   return await Stock.findAll({
     where: filters,
-    include: [StockSector],
-  });
-};
-
-const addStockPrice = async (stockId, priceData) => {
-  return await StockPrice.create({
-    ...priceData,
-    stock_id: stockId,
-    id: crypto.randomUUID(),
+    include: [StockExchange, StockSector],
   });
 };
 
@@ -85,5 +90,4 @@ module.exports = {
   getStockExchanges,
   createStock,
   getStocks,
-  addStockPrice,
 };
